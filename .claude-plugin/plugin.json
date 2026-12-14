@@ -1,0 +1,21 @@
+{
+  "name": "usage-meter",
+  "description": "Check Claude plan usage (session, weekly, and per-model limits, plus extra spend) as text or agent-ready JSON. Unofficial.",
+  "author": {
+    "name": "Zachariah Victor"
+  },
+  "homepage": "https://github.com/zachvictor/claude-usage",
+  "repository": "https://github.com/zachvictor/claude-usage",
+  "license": "MIT",
+  "keywords": [
+    "usage",
+    "rate-limits",
+    "quota",
+    "plan"
+  ],
+  "network": {
+    "hosts": [
+      "api.anthropic.com"
+    ]
+  }
+}
