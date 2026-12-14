@@ -8,41 +8,45 @@ permissions:
   contents: read
 
 jobs:
-  shellcheck:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck --version && shellcheck skills/usage-meter/scripts/claude-usage test/run.sh
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv sync --locked
+      - run: uv run ruff format --check
+      - run: uv run ruff check
+      - run: uv run ty check skills/usage-meter/scripts/claude-usage test
+      - name: The Python floor agrees in pyproject.toml and .python-version
+        run: |
+          floor=$(sed -n 's/^requires-python = ">=\([0-9.]*\)"$/\1/p' pyproject.toml)
+          pinned=$(tr -d '[:space:]' < .python-version)
+          echo "requires-python floor: ${floor:-<none>}; .python-version: ${pinned:-<none>}"
+          test -n "$floor" && test "$floor" = "$pinned"
 
   test:
-    name: test (${{ matrix.os }})
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.9", "3.15"]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v7
-      - name: Tool versions
-        run: |
-          echo "uname: $(uname -a)"
-          echo "bash: $BASH_VERSION"
-          jq --version
-          curl --version | head -n 1
-          command -v column || echo "column: not found"
-      - run: test/run.sh
+      - uses: astral-sh/setup-uv@v10.4.2
+      # The tests need only the standard library, so skip the project's dev tools.
+      - run: uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s test -v
 
   plugin:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Check plugin JSON
+      - name: Check plugin JSON and layout
         run: |
           jq -e '.name == "usage-meter"' .claude-plugin/plugin.json
           jq -e '.plugins[0].name == "usage-meter" and .plugins[0].source == "."' .claude-plugin/marketplace.json
           test -L bin/claude-usage
           test "$(readlink bin/claude-usage)" = ../skills/usage-meter/scripts/claude-usage
           test -x skills/usage-meter/scripts/claude-usage
+          head -n 1 skills/usage-meter/scripts/claude-usage | grep -qx '#!/usr/bin/env python3'

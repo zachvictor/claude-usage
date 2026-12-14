@@ -1,6 +1,6 @@
 {
   "name": "usage-meter",
-  "description": "Check Claude plan usage (session, weekly, and per-model limits, plus extra spend) as text or agent-ready JSON. Unofficial.",
+  "description": "Check Claude plan usage (session, weekly, and per-model weekly limits) as text or agent-ready JSON, from Claude Code's own /usage. Unofficial.",
   "author": {
     "name": "Zachariah Victor"
   },
@@ -14,8 +14,6 @@
     "plan"
   ],
   "network": {
-    "hosts": [
-      "api.anthropic.com"
-    ]
+    "hosts": []
   }
 }

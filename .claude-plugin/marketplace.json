@@ -1,12 +1,14 @@
 {
   "name": "claude-usage",
-  "owner": { "name": "Zachariah Victor" },
+  "owner": {
+    "name": "Zachariah Victor"
+  },
   "description": "The usage-meter plugin: Claude plan usage for people and agents. Unofficial.",
   "plugins": [
     {
       "name": "usage-meter",
       "source": ".",
-      "description": "Check Claude plan usage (session, weekly, and per-model limits, plus extra spend) as text or agent-ready JSON. Unofficial."
+      "description": "Check Claude plan usage (session, weekly, and per-model weekly limits) as text or agent-ready JSON, from Claude Code's own /usage. Unofficial."
     }
   ]
 }
