@@ -1,153 +1,379 @@
-#!/usr/bin/env bash
-# claude-usage: print your Claude usage as percentages.
-#
-# Usage: claude-usage [--json | --raw] [-h|--help]
-#   (default)  one line per meter that the account has
-#   --json     normalized JSON (schema "claude-usage/v1"; see README)
-#   --raw      the raw API response
-#
-# Reads the Claude Code OAuth token from the macOS Keychain, or from
-# ~/.claude/.credentials.json (Linux). Calls an undocumented endpoint,
-# so the response shape can change without notice.
-set -euo pipefail
+#!/usr/bin/env python3
+"""claude-usage: print your Claude plan usage as percentages.
 
-SCHEMA=claude-usage/v1
+Usage: claude-usage [--json | --raw] [-h|--help]
+  (default)  one line per limit
+  --json     normalized JSON (schema "claude-usage/v2"; see README)
+  --raw      the text of Claude Code's /usage command
 
-usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
+Runs Claude Code's own /usage command in print mode (`claude -p`).
+This script calls no endpoint and never reads your credentials.
 
-mode=text
-(( $# <= 1 )) || { usage >&2; exit 2; }
-case "${1-}" in
-  "") ;;
-  --json) mode=json ;;
-  --raw) mode=raw ;;
-  -h|--help) usage; exit 0 ;;
-  *) usage >&2; exit 2 ;;
-esac
+Thresholds for warning and critical come from built-in defaults. A JSON
+file can override them: $CLAUDE_USAGE_CONFIG, or else
+${XDG_CONFIG_HOME:-~/.config}/claude-usage/config.json. See README.
+"""
 
-# die CODE MESSAGE [HTTP_STATUS]: report on stderr; in --json mode, also
-# print an error document on stdout so a caller always gets JSON.
-die() {
-  echo "claude-usage: $2" >&2
-  if [[ $mode == json ]]; then
-    if command -v jq >/dev/null; then
-      jq -n --arg s "$SCHEMA" --arg c "$1" --arg m "$2" --arg h "${3-}" \
-        '{schema: $s, error: {code: $c, message: $m, http_status: ($h | tonumber? // null)}}'
-    else # Only our own messages reach here, and they hold no quotes.
-      printf '{"schema":"%s","error":{"code":"%s","message":"%s","http_status":null}}\n' "$SCHEMA" "$1" "$2"
-    fi
-  fi
-  exit 1
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA = "claude-usage/v2"
+
+# A model name that does not exist. /usage is a local command and ignores
+# it. If a Claude Code release ever sent "/usage" to a model instead, the
+# request fails at no cost rather than spending usage.
+NO_INFERENCE_MODEL = "claude-usage-no-inference-guard"
+
+# The built-in thresholds, in percent. They match the warning and critical
+# values that the usage endpoint sent for one account in 2026-12.
+BUILT_IN = {"warning": 75.0, "critical": 90.0}
+
+SEVERITY_ORDER = ["normal", "unknown", "warning", "critical"]
+
+MONTHS = {
+    m: i
+    for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)
 }
 
-for cmd in jq curl; do
-  command -v "$cmd" >/dev/null || die missing_dependency "$cmd not found"
-done
+# A limit line of /usage: "<label>: <n>% used · resets <time> (UTC)".
+LIMIT_LINE = re.compile(
+    r"""
+    ^(?P<label>Current\ session|Current\ week\ \((?P<scope>[^)]+)\))
+    :\ (?P<pct>[0-9]+(?:\.[0-9]+)?)%\ used
+    (?:\ ·\ resets\ (?P<when>.+))?$
+""",
+    re.VERBOSE,
+)
 
-creds_file="${CLAUDE_CREDENTIALS_FILE:-$HOME/.claude/.credentials.json}"
-if [[ "$(uname)" == Darwin ]]; then
-  creds=$(security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null) \
-    || die no_credentials "no 'Claude Code-credentials' item in the Keychain. Run 'claude' and log in."
-elif [[ -r "$creds_file" ]]; then
-  creds=$(<"$creds_file")
-else
-  die no_credentials "cannot read $creds_file"
-fi
+# A reset time: "Dec 20 at 6:59am (UTC)", "Dec 20, 2027 at 7am (UTC)", or "6:59am (UTC)".
+RESET_TIME = re.compile(
+    r"""
+    ^(?:(?P<mon>[A-Z][a-z]{2})\ (?P<day>[0-9]{1,2})(?:,\ (?P<year>[0-9]{4}))?\ at\ )?
+    (?P<hour>[0-9]{1,2})(?::(?P<minute>[0-9]{2}))?(?P<ampm>am|pm)\ \(UTC\)$
+""",
+    re.VERBOSE,
+)
 
-token=$(jq -r '.claudeAiOauth.accessToken // empty' <<<"$creds")
-[[ -n "$token" ]] || die no_credentials "no access token in the credentials"
 
-# Keep the token out of the process list: pass the header on stdin.
-# The last line of the output is the HTTP status.
-response=$(curl -sS --max-time 15 -w '\n%{http_code}' https://api.anthropic.com/api/oauth/usage \
-  -H @- -H "anthropic-beta: oauth-2025-04-20" <<<"Authorization: Bearer $token") \
-  || die request_failed "request failed (network error or timeout)"
-http_status=${response##*$'\n'}
-body=${response%$'\n'*}
-if [[ $http_status != 200 ]]; then
-  echo "$body" >&2
-  case $http_status in
-    401|403) die unauthorized "HTTP $http_status (an expired token? Run 'claude' once to refresh it)" "$http_status" ;;
-    *)       die http_error "HTTP $http_status from the usage endpoint" "$http_status" ;;
-  esac
-fi
+class UsageError(Exception):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
 
-if [[ $mode == raw ]]; then
-  jq . <<<"$body"
-  exit 0
-fi
 
-# Normalize the response. Meters come from limits[] verbatim: kind,
-# group, scope, severity, and order are the server's. Timestamps become
-# UTC seconds; money becomes decimal units; nulls of unknown keys go away.
-normalized=$(jq --arg schema "$SCHEMA" '
-  def epoch:
-    ( capture("^(?<d>\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\d)(\\.\\d+)?(?<z>Z|[+-]\\d\\d:\\d\\d)$")
-      // error("unparsed timestamp: \(.)") )
-    | (.d + "Z" | fromdateiso8601)
-      - (if .z == "Z" then 0
-         else (.z[0:1] + "1" | tonumber) * ((.z[1:3] | tonumber) * 3600 + (.z[4:6] | tonumber) * 60) end);
-  def duration:
-    if . <= 0 then "now"
-    else [(. / 86400 | floor), (. % 86400 / 3600 | floor), (. % 3600 / 60 | floor)] as [$d, $h, $m]
-      | [ (select($d > 0) | "\($d)d"), (select($h > 0) | "\($h)h"), (select($d == 0 and $m > 0) | "\($m)m") ]
-      | if length == 0 then "<1m" else join(" ") end
-    end;
-  def money:
-    if . == null then null
-    else pow(10; .exponent) as $div
-      | (.amount_minor % $div | tostring) as $frac
-      | { amount: (.amount_minor / $div),
-          currency,
-          display: ("\(.currency) \(.amount_minor / $div | floor)"
-                    + (if .exponent > 0 then "." + ("0" * .exponent + $frac)[-.exponent:] else "" end)) }
-    end;
-  def scope_name: .scope.model.display_name // .scope.surface.display_name;
+# --- Claude Code ----------------------------------------------------------
 
-  if (.limits | type) != "array" then error("no limits[] in the response") else . end
-  | (now | floor) as $now
-  | { schema: $schema,
-      as_of: ($now | todate),
-      limits: [ .limits[]
-        | (.resets_at | if . == null then null else epoch end) as $reset
-        | { kind, group,
-            label: ([.group, scope_name] | map(select(. != null)) | join(" ")),
-            scope: scope_name,
-            percent: (.percent_precise // .percent),
-            severity,
-            active: (.is_active == true),
-            resets_at: ($reset | if . == null then null else todate end),
-            resets_in_seconds: ($reset | if . == null then null else . - $now end),
-            resets_in: ($reset | if . == null then null else . - $now | duration end) } ],
-      spend: (.spend | if . == null then null else
-        { enabled: (.enabled == true),
-          disabled_reason,
-          percent,
-          severity,
-          used: (.used | money),
-          limit: (.limit | money) } end),
-      thresholds: (.meter | if . == null then null else {warning, critical} end) }
-  | .status = ( [ .limits[].severity, (.spend | select(.enabled) | .severity) ] as $s
-      | if any($s[]; . == "critical") then "critical"
-        elif any($s[]; . == "warning") then "warning"
-        elif all($s[]; . == "normal") then "normal"
-        else "unknown" end )
-  | {schema, as_of, status, limits, spend, thresholds}
-' <<<"$body" 2>&1) || die bad_response "cannot read the response: ${normalized#jq: error*: }"
 
-if [[ $mode == json ]]; then
-  echo "$normalized"
-  exit 0
-fi
+def run_claude(args: list[str]) -> subprocess.CompletedProcess:
+    """Run Claude Code from a neutral directory, so no project settings apply.
+    TZ=UTC makes /usage print reset times in UTC."""
+    exe = shutil.which("claude")
+    if exe is None:
+        raise UsageError("missing_dependency", "claude not found on PATH")
+    return subprocess.run(
+        [exe, *args],
+        cwd=tempfile.gettempdir(),
+        env={**os.environ, "TZ": "UTC"},
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
 
-jq -r '
-  def pct: tostring + "%";
-  [ ( .limits[]
-      | [ .label, (.percent | pct), (.severity // "n/a"),
-          (if .resets_at then "resets in \(.resets_in) (\(.resets_at))" else "-" end) ] ),
-    ( .spend | select(. != null)
-      | [ "extra spend", (.percent | pct), (.severity // "n/a"),
-          "\(.used.display // "n/a") of \(.limit.display // "n/a")"
-          + (if .enabled then "" else " (disabled: \(.disabled_reason // "n/a"))" end) ] )
-  ] | if length == 0 then "no usage meters in the response" else .[] | join("\t") end
-' <<<"$normalized" | column -t -s $'\t'
+
+def fetch_usage_text() -> tuple[str, str | None]:
+    """Return the /usage text and the Claude Code version."""
+    version_run = run_claude(["--version"])
+    version = version_run.stdout.split()[0] if version_run.returncode == 0 and version_run.stdout.split() else None
+
+    run = run_claude(
+        [
+            "-p",
+            "/usage",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--model",
+            NO_INFERENCE_MODEL,
+        ]
+    )
+    try:
+        response = json.loads(run.stdout)
+    except json.JSONDecodeError:
+        detail = (run.stderr or run.stdout).strip() or f"exit {run.returncode}"
+        raise UsageError("claude_failed", f"claude -p /usage failed: {detail}") from None
+    if not isinstance(response, dict):
+        raise UsageError("bad_response", "claude -p /usage returned JSON that is not an object")
+
+    # Claude Code must run /usage as a local command, with no model call.
+    if response.get("local_command") != "usage" or (response.get("total_cost_usd") or 0) != 0:
+        raise UsageError(
+            "not_local_command",
+            f"claude did not run /usage as a local command "
+            f"(local_command: {response.get('local_command')}, cost: {response.get('total_cost_usd')})",
+        )
+    if response.get("is_error") or run.returncode != 0:
+        raise UsageError("claude_failed", f"claude -p /usage reported an error: {response.get('result')}")
+    text = response.get("result")
+    if not isinstance(text, str):
+        raise UsageError("bad_response", "claude -p /usage returned no text")
+    return text, version
+
+
+# --- Parsing --------------------------------------------------------------
+
+
+def parse_reset(when: str, now: datetime) -> datetime | None:
+    """Parse a /usage reset time. Without a year or a date, take the next
+    such time after now. Return None for a form this parser does not know."""
+    m = RESET_TIME.match(when)
+    if m is None or (m["mon"] is not None and m["mon"] not in MONTHS):
+        return None
+    hour = int(m["hour"]) % 12 + (12 if m["ampm"] == "pm" else 0)
+    minute = int(m["minute"] or 0)
+    try:
+        if m["mon"] is None:
+            t = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            return t + timedelta(days=1) if t < now - timedelta(minutes=1) else t
+        month, day = MONTHS[m["mon"]], int(m["day"])
+        if m["year"] is not None:
+            return datetime(int(m["year"]), month, day, hour, minute, tzinfo=timezone.utc)
+        t = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
+        return t.replace(year=now.year + 1) if t < now - timedelta(days=1) else t
+    except ValueError:  # Such as Feb 30.
+        return None
+
+
+def duration(seconds: int) -> str:
+    if seconds <= 0:
+        return "now"
+    d, h, m = seconds // 86400, seconds % 86400 // 3600, seconds % 3600 // 60
+    parts = ([f"{d}d"] if d else []) + ([f"{h}h"] if h else []) + ([f"{m}m"] if m and not d else [])
+    return " ".join(parts) or "<1m"
+
+
+def parse_usage(text: str, now: datetime) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return the limits and the unparsed lines. A line that mentions
+    "% used" in an unknown form is unparsed, so a format change is visible."""
+    limits, unparsed = [], []
+    for line in (raw.rstrip() for raw in text.splitlines()):
+        m = LIMIT_LINE.match(line)
+        if m is None:
+            if "% used" in line:
+                unparsed.append(line.strip())
+            continue
+        session = m["label"] == "Current session"
+        scope = None if session or m["scope"] == "all models" else re.sub(r" only$", "", m["scope"])
+        reset = parse_reset(m["when"], now) if m["when"] else None
+        limits.append(
+            {
+                "kind": "session" if session else ("weekly_all" if scope is None else "weekly_scoped"),
+                "group": "session" if session else "weekly",
+                "label": m["label"],
+                "scope": scope,
+                "percent": float(m["pct"]) if "." in m["pct"] else int(m["pct"]),
+                "resets_at": reset.strftime("%Y-%m-%dT%H:%M:%SZ") if reset else None,
+                "resets_in_seconds": int((reset - now).total_seconds()) if reset else None,
+                "resets_in": duration(int((reset - now).total_seconds())) if reset else None,
+                "resets_text": m["when"],
+            }
+        )
+    return limits, unparsed
+
+
+# --- Thresholds -----------------------------------------------------------
+
+
+def config_path() -> Path | None:
+    """$CLAUDE_USAGE_CONFIG if set (it must exist), else the XDG path if it exists."""
+    explicit = os.environ.get("CLAUDE_USAGE_CONFIG")
+    if explicit:
+        return Path(explicit).expanduser()
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    path = Path(base) / "claude-usage" / "config.json"
+    return path if path.is_file() else None
+
+
+def _check_level(where: str, level: Any) -> dict[str, float]:
+    if not isinstance(level, dict):
+        raise UsageError("config_error", f"{where} must be an object")
+    for key, value in level.items():
+        if key not in ("warning", "critical"):
+            raise UsageError("config_error", f"{where}: unknown key {key!r} (use warning, critical)")
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 100:
+            raise UsageError("config_error", f"{where}.{key} must be a number from 0 to 100")
+    return {k: float(v) for k, v in level.items()}
+
+
+def _check_order(where: str, merged: dict[str, float]) -> None:
+    if merged["warning"] > merged["critical"]:
+        raise UsageError(
+            "config_error", f"{where}: warning ({merged['warning']:g}) is above critical ({merged['critical']:g})"
+        )
+
+
+def load_config(path: Path | None) -> dict[str, Any]:
+    """Read and check the config. Return {default, kinds, scopes}, each level
+    holding only the keys that the file sets."""
+    config: dict[str, Any] = {"default": {}, "kinds": {}, "scopes": {}}
+    if path is None:
+        return config
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise UsageError("config_error", f"config file not found: {path}") from None
+    except (OSError, json.JSONDecodeError) as e:
+        raise UsageError("config_error", f"cannot read config {path}: {e}") from e
+    if not isinstance(raw, dict):
+        raise UsageError("config_error", f"{path}: the top level must be an object")
+    for key in raw:
+        if key not in ("default", "kinds", "scopes") and not key.startswith("_"):
+            raise UsageError(
+                "config_error", f"{path}: unknown key {key!r} (use default, kinds, scopes; '_' keys are comments)"
+            )
+    config["default"] = _check_level("default", raw.get("default", {}))
+    for section in ("kinds", "scopes"):
+        entries = raw.get(section, {})
+        if not isinstance(entries, dict):
+            raise UsageError("config_error", f"{section} must be an object")
+        config[section] = {name: _check_level(f"{section}.{name}", level) for name, level in entries.items()}
+
+    base = {**BUILT_IN, **config["default"]}
+    _check_order("default", base)
+    for kind, level in config["kinds"].items():
+        _check_order(f"kinds.{kind}", {**base, **level})
+    scoped = {**base, **config["kinds"].get("weekly_scoped", {})}
+    for scope, level in config["scopes"].items():
+        _check_order(f"scopes.{scope}", {**scoped, **level})
+    return config
+
+
+def thresholds_for(limit: dict[str, Any], config: dict[str, Any]) -> dict[str, float]:
+    """Most specific wins: built-in, then default, then kinds.<kind>, then scopes.<scope>."""
+    merged = {**BUILT_IN, **config["default"], **config["kinds"].get(limit["kind"], {})}
+    if limit["scope"] is not None:
+        merged.update(config["scopes"].get(limit["scope"], {}))
+    _check_order(f"thresholds for {limit['label']}", merged)
+    return merged
+
+
+def grade(percent: float, thresholds: dict[str, float]) -> str:
+    if percent >= thresholds["critical"]:
+        return "critical"
+    if percent >= thresholds["warning"]:
+        return "warning"
+    return "normal"
+
+
+# --- Output ---------------------------------------------------------------
+
+
+def normalize(
+    text: str, version: str | None, now: datetime, path: Path | None, config: dict[str, Any]
+) -> dict[str, Any]:
+    """Build the JSON document. `config` is load_config(path)."""
+    limits, unparsed = parse_usage(text, now)
+    for limit in limits:
+        th = thresholds_for(limit, config)
+        limit["severity"] = grade(limit["percent"], th)
+        limit["thresholds"] = {k: (int(v) if float(v).is_integer() else v) for k, v in th.items()}
+    severities = [lim["severity"] for lim in limits] + (["unknown"] if unparsed else [])
+    return {
+        "schema": SCHEMA,
+        "as_of": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "status": max(severities, key=SEVERITY_ORDER.index, default="normal"),
+        "limits": [
+            {
+                k: lim[k]
+                for k in (
+                    "kind",
+                    "group",
+                    "label",
+                    "scope",
+                    "percent",
+                    "severity",
+                    "thresholds",
+                    "resets_at",
+                    "resets_in_seconds",
+                    "resets_in",
+                    "resets_text",
+                )
+            }
+            for lim in limits
+        ],
+        "unparsed": unparsed,
+        "grading": {"source": "config" if path else "built-in", "config_file": str(path) if path else None},
+        "source": {"command": "claude -p /usage", "claude_version": version},
+    }
+
+
+def render_text(doc: dict[str, Any]) -> str:
+    rows = [
+        [
+            lim["label"],
+            f"{lim['percent']}%",
+            lim["severity"],
+            f"resets in {lim['resets_in']} ({lim['resets_at']})"
+            if lim["resets_at"]
+            else (f"resets {lim['resets_text']}" if lim["resets_text"] else "-"),
+        ]
+        for lim in doc["limits"]
+    ]
+    rows += [["unparsed", line, "unknown", "-"] for line in doc["unparsed"]]
+    if not rows:
+        return "no usage limits reported"
+    widths = [max(len(row[i]) for row in rows) for i in range(3)]
+    return "\n".join("  ".join(cell.ljust(w) for cell, w in zip(row[:3], widths)) + "  " + row[3] for row in rows)
+
+
+def main(
+    argv: list[str],
+    fetch: Callable[[], tuple[str, str | None]] = fetch_usage_text,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc).replace(microsecond=0),
+) -> int:
+    usage = __doc__.split("\n\n", 2)[1] + "\n"
+    if len(argv) > 1 or (argv and argv[0] not in ("--json", "--raw", "-h", "--help")):
+        sys.stderr.write(usage)
+        return 2
+    mode = {"--json": "json", "--raw": "raw", "-h": "help", "--help": "help"}.get(argv[0] if argv else "", "text")
+    if mode == "help":
+        print(__doc__.strip())
+        return 0
+    try:
+        # Check the config before the slow `claude` call, so a bad config fails at once.
+        path = config_path()
+        config = load_config(path) if mode != "raw" else None
+        text, version = fetch()
+        if config is None:
+            print(text)
+            return 0
+        doc = normalize(text, version, now(), path, config)
+    except UsageError as e:
+        print(f"claude-usage: {e.message}", file=sys.stderr)
+        if mode == "json":
+            print(json.dumps({"schema": SCHEMA, "error": {"code": e.code, "message": e.message}}, indent=2))
+        return 1
+    print(json.dumps(doc, indent=2, ensure_ascii=False) if mode == "json" else render_text(doc))
+    return 0
+
+
+if __name__ == "__main__":
+    # /usage text holds non-ASCII ("·"); a Windows console may default to a legacy code page.
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8")
+    sys.exit(main(sys.argv[1:]))

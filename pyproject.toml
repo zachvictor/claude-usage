@@ -1,0 +1,28 @@
+[project]
+name = "claude-usage"
+# Required by PEP 621, but unused: nothing is released, and the plugin tracks commits.
+version = "0"
+description = "Claude plan usage for people and agents. Unofficial."
+readme = "README.md"
+license = "MIT"
+# The script uses only the standard library. 3.9 is the floor because
+# Apple's /usr/bin/python3 (Command Line Tools) is 3.9.
+requires-python = ">=3.9"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "ruff~=0.17.7",
+    "ty~=1.4.0",
+]
+
+[tool.uv]
+# A script, not an installable package.
+package = false
+
+[tool.ruff]
+line-length = 120
+include = ["pyproject.toml", "skills/usage-meter/scripts/claude-usage", "test/**/*.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
