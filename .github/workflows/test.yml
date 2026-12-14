@@ -33,10 +33,6 @@ jobs:
           jq --version
           curl --version | head -n 1
           command -v column || echo "column: not found"
-      - name: Line endings of jq and of command substitution
-        run: |
-          echo "jq -r output bytes:"; jq -rn '"a","b"' | od -c
-          x=$(jq -rn '"a","b"'); echo "\$(jq -r) bytes:"; printf '%s' "$x" | od -c
       - run: test/run.sh
 
   plugin:

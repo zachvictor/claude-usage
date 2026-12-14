@@ -18,7 +18,7 @@ The meters come from the server, so they differ by account.
 
 - `bash`, `curl`, `jq`
 - A logged-in Claude Code (`claude`). The script reads its OAuth token.
-- macOS. Linux should work but is untested (see [Notes](#notes)).
+- macOS, Linux, or Windows with Git Bash. Only macOS is tested against the live endpoint (see [Notes](#notes)).
 
 ## Install
 
@@ -143,7 +143,8 @@ claude-usage --json | jq -r '.limits[] | select(.severity != "normal") | "\(.lab
 ## Notes
 
 - On macOS, the token comes from the Keychain item `Claude Code-credentials`. The first run can show a Keychain prompt.
-- On Linux, the token comes from `~/.claude/.credentials.json` (override with `CLAUDE_CREDENTIALS_FILE`). This path is untested.
+- On Linux and Windows, the token comes from `~/.claude/.credentials.json` (override with `CLAUDE_CREDENTIALS_FILE`). Nobody has tested this path against the live endpoint yet.
+- CI runs offline tests (`test/run.sh`) on Linux, macOS, and Windows (Git Bash). On Windows, the output has CRLF line endings, from jq.
 - The script sends one request, to `api.anthropic.com`. It does not store, cache, or print the token, and it keeps the token out of the process list.
 - The endpoint (`/api/oauth/usage`) is undocumented. If the response drops `limits[]`, `--json` reports `bad_response` rather than guess.
 - The script does not refresh the token. If it expires, run `claude` once.
