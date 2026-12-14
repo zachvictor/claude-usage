@@ -1,0 +1,2 @@
+# Keep LF in every checkout, including Windows: bash cannot run a CRLF script.
+* text=auto eol=lf
