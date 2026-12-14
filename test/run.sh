@@ -103,6 +103,9 @@ run() {
   code=0
   out=$("$script" "$@" 2>"$work/stderr") || code=$?
   err=$(<"$work/stderr")
+  # jq on Windows ends lines with CRLF; compare the text without the CRs.
+  out=${out//$'\r'/}
+  err=${err//$'\r'/}
 }
 
 ok()  { pass=$((pass + 1)); echo "ok   $1"; }
