@@ -13,6 +13,14 @@ Current week (Opus)        78%  warning  resets in 5d 9h (2026-12-20T06:59:00Z)
 
 The limits come from your account, so they differ by plan.
 
+## Why `/usage`
+
+`/usage` gives the most detailed usage data that is available without an API key, through Claude Code itself:
+
+- It shows each limit, including the per-model weekly limits (for example, `Current week (Opus)`), with its reset time.
+- The status line data that Claude Code passes to scripts has only the 5-hour and 7-day limits, and only on some plans.
+- Other usage tools read the Claude Code OAuth token and call an undocumented endpoint. [Anthropic's terms](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) limit subscription credentials to Claude Code and Anthropic's own apps. This tool never touches the token: Claude Code makes the request, as it does for `/usage` in a session. It is designed to stay within those terms, but Anthropic has not reviewed it.
+
 ## How it works
 
 The script runs `claude -p "/usage"`, the `/usage` command in Claude Code's print mode, and parses the text.
