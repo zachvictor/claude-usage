@@ -43,26 +43,71 @@ SEVERITY_ORDER = ["normal", "unknown", "warning", "critical"]
 
 MONTHS = {
     m: i
-    for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], start=1)
+    for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], start=1)
 }
 
-# A limit line of /usage: "<label>: <n>% used · resets <time> (UTC)".
-LIMIT_LINE = re.compile(
+# The parsers accept any variation that cannot change what a line means
+# (extra words, spacing, case, separator glyph, spelling of a date or of UTC),
+# and refuse any that could, so that a real format change shows up as
+# unparsed. Each gap between two anchors is a lazy run of a character class
+# that cannot hold the next anchor: a gap before a number is \D*?, so it can
+# never skip a number.
+
+# The head of a limit line: "<label>: <n>% used", where the label names the
+# session or a week, with an optional scope in parentheses. The rest, if any,
+# is a list of segments after a separator: " · day 4 of 7 · resets <time>".
+LIMIT_HEAD = re.compile(
     r"""
-    ^(?P<label>Current\ session|Current\ week\ \((?P<scope>[^)]+)\))
-    :\ (?P<pct>[0-9]+(?:\.[0-9]+)?)%\ used
-    (?:\ ·\ resets\ (?P<when>.+))?$
+    ^\s*(?P<label>
+        (?P<session>current\s+session\b[^:]*?)
+      | current\s+week\b[^:(]*?(?:\(\s*(?P<scope>[^()]+?)\s*\))?[^:(]*?   # A paren that is not the scope fails.
+    )
+    \s*:\D*?(?P<pct>[0-9]+(?:\.[0-9]+)?)\s*%\s*used\b[^·•∙⋅|]*
+    (?P<rest>[·•∙⋅|].*)?$
 """,
-    re.VERBOSE,
+    re.VERBOSE | re.IGNORECASE,
 )
 
-# A reset time: "Dec 20 at 6:59am (UTC)", "Dec 20, 2027 at 7am (UTC)", or "6:59am (UTC)".
+# A line that looks like a limit: unparsed if LIMIT_HEAD does not match it.
+LIMIT_LIKE = re.compile(r"[0-9]\s*%.*?\bused\b", re.IGNORECASE)
+
+# The separator between segments: a middle dot, a bullet, or a bar.
+SEGMENT_SEP = re.compile(r"\s*[·•∙⋅|]\s*")
+
+# The reset segment: "resets <time>", "reset: <time>", "next reset <time>".
+RESET_SEGMENT = re.compile(r"\breset(?:s|ting)?\b\s*:?\s*(?P<when>\S.*?)\s*$", re.IGNORECASE)
+
+# Scopes that mean the limit covers every model.
+ALL_MODELS = re.compile(r"^all(?:\s+models)?$", re.IGNORECASE)
+
+# A reset time in UTC: "Dec 20 at 6:59am (UTC)", "on Sat, December 20th, 2027 at 7 a.m. UTC",
+# "tomorrow at 07:00 (GMT)", "6:59am (UTC)". A time zone other than UTC does not match.
 RESET_TIME = re.compile(
     r"""
-    ^(?:(?P<mon>[A-Z][a-z]{2})\ (?P<day>[0-9]{1,2})(?:,\ (?P<year>[0-9]{4}))?\ at\ )?
-    (?P<hour>[0-9]{1,2})(?::(?P<minute>[0-9]{2}))?(?P<ampm>am|pm)\ \(UTC\)$
+    ^\D*?(?:
+        \b(?P<mon>jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?
+        \s*(?P<day>[0-9]{1,2})(?:st|nd|rd|th)?\b
+        (?:,?\s*(?P<year>[0-9]{4})\b)?
+      | \b(?P<rel>today|tomorrow)\b
+    )?
+    \D*?\b(?P<hour>[0-9]{1,2})                  # An hour needs minutes or am/pm, so a
+    (?:[:.](?P<minute>[0-9]{2}))?               # bare day such as "Dec 20" is no hour.
+    (?(minute)(?:\s*(?P<ampm>[ap])\.?\s*m\b\.?)?|\s*(?P<ampm2>[ap])\.?\s*m\b\.?)
+    [^0-9a-z]*\b(?:utc|gmt|etc/utc|z)(?:\s*[+-]\s*0{1,2}(?::?00)?)?\b
+    [\s).]*$
 """,
-    re.VERBOSE,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+# A reset time as a duration from now: "in 3d 4h", "in 2 hours 30 min".
+RESET_IN = re.compile(
+    r"""
+    ^\s*in\s+(?=[0-9])
+    (?:(?P<d>[0-9]+)\s*d(?:ays?)?\b\s*)?
+    (?:(?P<h>[0-9]+)\s*h(?:(?:ou)?rs?)?\b\s*)?
+    (?:(?P<m>[0-9]+)\s*m(?:in(?:ute)?s?)?\b\s*)?$
+""",
+    re.VERBOSE | re.IGNORECASE,
 )
 
 
@@ -140,16 +185,29 @@ def fetch_usage_text() -> tuple[str, str | None]:
 def parse_reset(when: str, now: datetime) -> datetime | None:
     """Parse a /usage reset time. Without a year or a date, take the next
     such time after now. Return None for a form this parser does not know."""
+    m = RESET_IN.match(when)
+    if m is not None and any(m.group("d", "h", "m")):
+        d, h, mi = (int(v or 0) for v in m.group("d", "h", "m"))
+        return now + timedelta(days=d, hours=h, minutes=mi)
     m = RESET_TIME.match(when)
-    if m is None or (m["mon"] is not None and m["mon"] not in MONTHS):
+    if m is None:
         return None
-    hour = int(m["hour"]) % 12 + (12 if m["ampm"] == "pm" else 0)
-    minute = int(m["minute"] or 0)
+    hour, minute = int(m["hour"]), int(m["minute"] or 0)
+    ampm = m["ampm"] or m["ampm2"]
+    if ampm is not None:
+        if not 1 <= hour <= 12:
+            return None
+        hour = hour % 12 + (12 if ampm.lower() == "p" else 0)
+    if hour > 23 or minute > 59:
+        return None
     try:
+        if m["rel"] is not None:
+            t = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            return t + timedelta(days=1) if m["rel"].lower() == "tomorrow" else t
         if m["mon"] is None:
             t = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             return t + timedelta(days=1) if t < now - timedelta(minutes=1) else t
-        month, day = MONTHS[m["mon"]], int(m["day"])
+        month, day = MONTHS[m["mon"].lower()], int(m["day"])
         if m["year"] is not None:
             return datetime(int(m["year"]), month, day, hour, minute, tzinfo=timezone.utc)
         t = datetime(now.year, month, day, hour, minute, tzinfo=timezone.utc)
@@ -170,26 +228,34 @@ def parse_usage(text: str, now: datetime) -> tuple[list[dict[str, Any]], list[st
     """Return the limits and the unparsed lines. A line that mentions
     "% used" in an unknown form is unparsed, so a format change is visible."""
     limits, unparsed = [], []
-    for line in (raw.rstrip() for raw in text.splitlines()):
-        m = LIMIT_LINE.match(line)
+    for line in text.splitlines():
+        m = LIMIT_HEAD.match(line)
         if m is None:
-            if "% used" in line:
+            if LIMIT_LIKE.search(line):
                 unparsed.append(line.strip())
             continue
-        session = m["label"] == "Current session"
-        scope = None if session or m["scope"] == "all models" else re.sub(r" only$", "", m["scope"])
-        reset = parse_reset(m["when"], now) if m["when"] else None
+        session = m["session"] is not None
+        raw_scope = m["scope"]
+        scope = (
+            None
+            if session or raw_scope is None or ALL_MODELS.match(raw_scope)
+            else re.sub(r"\s+only$", "", raw_scope, flags=re.IGNORECASE)
+        )
+        segments = SEGMENT_SEP.split(m["rest"] or "")
+        when = next((r["when"] for r in map(RESET_SEGMENT.search, segments) if r), None)
+        reset = parse_reset(when, now) if when else None
+        label = " ".join(m["label"].split())
         limits.append(
             {
                 "kind": "session" if session else ("weekly_all" if scope is None else "weekly_scoped"),
                 "group": "session" if session else "weekly",
-                "label": m["label"],
+                "label": label,
                 "scope": scope,
                 "percent": float(m["pct"]) if "." in m["pct"] else int(m["pct"]),
                 "resets_at": reset.strftime("%Y-%m-%dT%H:%M:%SZ") if reset else None,
                 "resets_in_seconds": int((reset - now).total_seconds()) if reset else None,
                 "resets_in": duration(int((reset - now).total_seconds())) if reset else None,
-                "resets_text": m["when"],
+                "resets_text": when,
             }
         )
     return limits, unparsed
@@ -333,11 +399,12 @@ def render_text(doc: dict[str, Any]) -> str:
         ]
         for lim in doc["limits"]
     ]
-    rows += [["unparsed", line, "unknown", "-"] for line in doc["unparsed"]]
-    if not rows:
+    if not rows and not doc["unparsed"]:
         return "no usage limits reported"
-    widths = [max(len(row[i]) for row in rows) for i in range(3)]
-    return "\n".join("  ".join(cell.ljust(w) for cell, w in zip(row[:3], widths)) + "  " + row[3] for row in rows)
+    widths = [max((len(row[i]) for row in rows), default=0) for i in range(3)]
+    lines = ["  ".join(cell.ljust(w) for cell, w in zip(row[:3], widths)) + "  " + row[3] for row in rows]
+    # An unparsed line is raw /usage text: keep it out of the columns so it cannot widen them.
+    return "\n".join(lines + [f"unparsed  {line}" for line in doc["unparsed"]])
 
 
 def main(

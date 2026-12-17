@@ -31,7 +31,7 @@ NOW = datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc)
 USAGE_TEXT = """You are currently using your subscription to power your Claude Code usage
 
 Current session: 23% used · resets 11:30pm (UTC)
-Current week (all models): 61% used · resets Dec 20 at 7am (UTC)
+Current week (all models): 61% used · day 4 of 7 · resets Dec 20 at 7am (UTC)
 Current week (Opus): 78% used · resets Dec 20 at 6:59am (UTC)
 Current week (Sonnet only): 95.5% used · resets Dec 20, 2026 at 7am (UTC)
 Usage credits: 12% used · $6.00 / $50.00
@@ -58,6 +58,14 @@ class ParseResetTest(unittest.TestCase):
             "8pm (UTC)": utc(2026, 12, 15, 20, 0),  # Earlier today, so tomorrow.
             "Jan 2 at 7am (UTC)": utc(2027, 1, 2, 7, 0),  # Past this year, so next year.
             "Dec 14 at 1am (UTC)": utc(2026, 12, 14, 1, 0),  # Hours ago: same year, not next.
+            "December 20th, 2027, 7 a.m. UTC": utc(2027, 12, 20, 7, 0),
+            "on Sat, Dec 20 at 07:00 (GMT)": utc(2026, 12, 20, 7, 0),
+            "dec 20 at 6.59PM (utc+00:00)": utc(2026, 12, 20, 18, 59),
+            "tomorrow at 9am (UTC)": utc(2026, 12, 15, 9, 0),
+            "today at 11pm (Etc/UTC)": utc(2026, 12, 14, 23, 0),
+            "in 3 hours": utc(2026, 12, 15, 0, 0),
+            "in 3d 4h": utc(2026, 12, 18, 1, 0),
+            "in 2 hours 30 min": utc(2026, 12, 14, 23, 30),
         }
         for text, want in cases.items():
             with self.subTest(text=text):
@@ -68,8 +76,13 @@ class ParseResetTest(unittest.TestCase):
             "Dec 20 at 7am (Pacific/Honolulu)",
             "Foo 20 at 7am (UTC)",
             "Feb 30 at 7am (UTC)",
-            "in 3 hours",
             "Dec 20 at 7am",
+            "Dec 20 (UTC)",  # A day, not an hour.
+            "Dec 20 at 7am (UTC+5)",
+            "Dec 20 at 7am PST (UTC-8)",
+            "Dec 20 at 13pm (UTC)",
+            "Dec 20 at 7:75am (UTC)",
+            "in a while",
         ]:
             with self.subTest(text=text):
                 self.assertIsNone(cu.parse_reset(text, NOW))
@@ -107,6 +120,7 @@ class ParseUsageTest(unittest.TestCase):
         self.assertEqual(limits[0]["resets_in_seconds"], 9000)
         self.assertEqual(limits[0]["resets_in"], "2h 30m")
         self.assertEqual(limits[2]["resets_text"], "Dec 20 at 6:59am (UTC)")
+        self.assertEqual(limits[1]["resets_text"], "Dec 20 at 7am (UTC)")
         self.assertEqual(unparsed, ["Usage credits: 12% used · $6.00 / $50.00"])
 
     def test_no_limits(self) -> None:
@@ -117,6 +131,30 @@ class ParseUsageTest(unittest.TestCase):
         self.assertEqual(unparsed, [])
         self.assertIsNone(limits[0]["resets_at"])
         self.assertEqual(limits[0]["resets_text"], "soon")
+
+    def test_supple_lines(self) -> None:
+        for line, want in {
+            "  current  week (Fable):57 %  used · day 4 of 7 · resets Dec 20 at 7am (UTC)": ("Fable", 57),
+            "Current week (all models): 57% used • resets Dec 20 at 7am (UTC)": (None, 57),
+            "Current week: 57% used | next reset: Dec 20 at 7am (UTC)": (None, 57),
+            "Current week (Opus only): about 12.5% used so far · resets Dec 20 at 7am (UTC)": ("Opus", 12.5),
+            "Current session (5h): 3% used · resets 11:30pm (UTC)": (None, 3),
+        }.items():
+            with self.subTest(line=line):
+                limits, unparsed = cu.parse_usage(line, NOW)
+                self.assertEqual(unparsed, [])
+                self.assertEqual((limits[0]["scope"], limits[0]["percent"]), want)
+                self.assertIsNotNone(limits[0]["resets_at"])
+
+    def test_meaning_changes_are_unparsed(self) -> None:
+        for line in [
+            "Current week (Opus (new)): 5% used",  # A scope this parser cannot read is not "all models".
+            "Current week: 3 of 5 days, 57% used",  # A number before the percent.
+            "Current month (all models): 5% used",  # An unknown period.
+            "Usage credits: 12% used · $6.00 / $50.00",
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(cu.parse_usage(line, NOW), ([], [line]))
 
     def test_crlf(self) -> None:
         limits, _ = cu.parse_usage("Current week (all models): 5% used · resets 8pm (UTC)\r\n", NOW)
@@ -312,7 +350,9 @@ class MainTest(unittest.TestCase):
         self.assertTrue(lines[0].startswith("Current session"))
         self.assertIn("resets in 2h 30m (2026-12-14T23:30:00Z)", lines[0])
         self.assertRegex(lines[2], r"^Current week \(Opus\) +78% +warning +resets in ")
-        self.assertRegex(lines[4], r"^unparsed +Usage credits: 12% used")
+        self.assertEqual(lines[4], "unparsed  Usage credits: 12% used · $6.00 / $50.00")
+        # The unparsed line does not widen the columns.
+        self.assertRegex(lines[0], r"^Current session {13}23% {4}normal ")
 
     def test_raw(self) -> None:
         code, out, _ = self.run_main(["--raw"])
